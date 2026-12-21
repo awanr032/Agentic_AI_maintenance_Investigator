@@ -128,13 +128,17 @@ def _execute_tool_call(name: str, arguments_json: str, split: str) -> dict[str, 
         args = json.loads(arguments_json)
     except json.JSONDecodeError:
         return {"error": "arguments were not valid JSON"}
+    if not isinstance(args, dict):
+        return {"error": "arguments must be a JSON object"}
     asset_type = args.get("asset_type")
     if not isinstance(asset_type, str) or not asset_type:
         return {"error": "asset_type must be a non-empty string"}
     top_n = args.get("top_n", 20)
     if not isinstance(top_n, int) or top_n <= 0:
         top_n = 20
-    return get_failure_history(asset_type=asset_type, top_n=top_n, split=split)
+    # [DoS] Same cap as query_agent.MAX_TOP_N: bound tool output size no
+    # matter what top_n the model asks for.
+    return get_failure_history(asset_type=asset_type, top_n=min(top_n, 50), split=split)
 
 
 # ---------------------------------------------------------------------------

@@ -15,6 +15,8 @@ and cached for the lifetime of this execution environment.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import sys
@@ -44,34 +46,97 @@ def _load_deepseek_key() -> str:
     _deepseek_key_cache = response["Parameter"]["Value"]
     return _deepseek_key_cache
 
+_AGENT_NAME = "extraction"
+
+
+# ---------------------------------------------------------------------------
+# Request hygiene and audit logging (docs/threat-model-stride.md). Kept inline
+# in each handler, not in a shared module, because each Lambda package is
+# assembled by hand and a new shared file is one more thing to forget to copy.
+# ---------------------------------------------------------------------------
+
+_JSON_HEADERS = {"content-type": "application/json", "x-content-type-options": "nosniff"}
+
+
+def _respond(status: int, body: Any) -> dict[str, Any]:
+    return {"statusCode": status, "headers": _JSON_HEADERS, "body": json.dumps(body)}
+
+
+def _parse_payload(event: Any) -> dict[str, Any] | None:
+    """[Tampering] Return the request payload as a dict, or None if it is not
+    one. Handles API Gateway / Function URL events (JSON string body, maybe
+    base64-encoded) and direct `aws lambda invoke` (the event is the payload).
+    Previously a non-JSON or non-object body raised before the try block and
+    surfaced as an unhandled 500."""
+    if not isinstance(event, dict):
+        return None
+    if "body" not in event:
+        return event
+    body = event.get("body")
+    if body is None:
+        return {}
+    if isinstance(body, str):
+        try:
+            if event.get("isBase64Encoded"):
+                body = base64.b64decode(body).decode("utf-8")
+            body = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            return None
+    return body if isinstance(body, dict) else None
+
+
+def _audit(event: Any, context: Any, outcome: str, **fields: Any) -> None:
+    """[Repudiation] One structured line per request in CloudWatch: request
+    id, caller IP, outcome. User text is logged only as length + a short hash,
+    so abuse can be correlated without storing what people typed."""
+    rc = event.get("requestContext", {}) if isinstance(event, dict) else {}
+    source_ip = (rc.get("http") or {}).get("sourceIp") or (rc.get("identity") or {}).get("sourceIp")
+    print(json.dumps({
+        "audit": True,
+        "agent": _AGENT_NAME,
+        "request_id": getattr(context, "aws_request_id", None),
+        "source_ip": source_ip,
+        "via": "http" if rc else "direct_invoke",
+        "outcome": outcome,
+        **fields,
+    }))
+
+
+def _fingerprint(text: str) -> dict[str, Any]:
+    return {"input_len": len(text), "input_sha256_16": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]}
+
 
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """event body: {"text": "<one MWO text>"}. Returns an API-Gateway/
     Function-URL-shaped response (statusCode + JSON body) so this same
     handler works whether it's invoked directly or through an HTTP front
     door later."""
-    os.environ["DEEPSEEK_API_KEY"] = _load_deepseek_key()
-
-    from src.extraction_agent import extract
-    from src.schema import entity_types, relation_types
-
-    body = event.get("body")
-    payload = json.loads(body) if isinstance(body, str) else (body or event)
+    payload = _parse_payload(event)
+    if payload is None:
+        _audit(event, context, "rejected_bad_body")
+        return _respond(400, {"error": "request body must be a JSON object"})
     text = payload.get("text")
-    if not text:
-        return {"statusCode": 400, "body": json.dumps({"error": '"text" is required'})}
+    if not isinstance(text, str) or not text.strip():
+        _audit(event, context, "rejected_missing_text")
+        return _respond(400, {"error": '"text" is required and must be a string'})
     if len(text) > MAX_TEXT_LENGTH:
-        return {
-            "statusCode": 400,
-            "body": json.dumps({"error": f"text exceeds {MAX_TEXT_LENGTH} character limit"}),
-        }
+        _audit(event, context, "rejected_too_long", **_fingerprint(text))
+        return _respond(400, {"error": f"text exceeds {MAX_TEXT_LENGTH} character limit"})
 
     try:
+        # Key loaded only after the request is known to be valid, inside the
+        # try, so an SSM failure is a clean 502 rather than an unhandled error.
+        os.environ["DEEPSEEK_API_KEY"] = _load_deepseek_key()
+        from src.extraction_agent import extract
+        from src.schema import entity_types, relation_types
+
         result = extract(text, entity_types(), relation_types())
     except Exception as e:  # noqa: BLE001
         # Log the real exception to CloudWatch (this print lands in the Lambda's
         # log group) but don't echo internal details back to an anonymous caller.
         print(f"extraction failed: {e!r}")
-        return {"statusCode": 502, "body": json.dumps({"error": "extraction failed"})}
+        _audit(event, context, "error", **_fingerprint(text))
+        return _respond(502, {"error": "extraction failed"})
 
-    return {"statusCode": 200, "body": json.dumps(result.to_dict())}
+    _audit(event, context, "ok", **_fingerprint(text))
+    return _respond(200, result.to_dict())

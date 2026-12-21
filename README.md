@@ -101,6 +101,19 @@ and rebuilding.
 Validation and Drafting Agents are built and tested locally but not yet deployed — both
 would reuse the same S3-backed `store.py` pattern the other three already prove out.
 
+### Security (STRIDE threat model)
+
+The deployment has a STRIDE threat model in [`docs/threat-model-stride.md`](docs/threat-model-stride.md),
+with each threat mapped to the Terraform or code that mitigates it. Main controls:
+
+- **Function URLs require AWS IAM (SigV4) auth.** Only the throttled API Gateway `/ask` route is public.
+- **API throttling and CORS:** 2 req/s with a burst of 5, and browser calls only from the project's own site.
+- **Least-privilege S3 access:** Query Agent is read-only, and Pattern Agent can write only `patterns/*`.
+- **Store bucket protection:** versioning, TLS-only access and explicit encryption.
+- **Prompt-injection guards on the public Query Agent:** fenced untrusted input, capped tool output and answer length.
+- **Audit logging:** a structured line per request (no raw user text), with log retention, plus API access logs.
+- **Optional AWS budget alert.**
+
 ## Setup
 
 ```bash
