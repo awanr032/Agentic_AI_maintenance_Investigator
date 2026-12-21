@@ -37,8 +37,12 @@ resource "aws_iam_role_policy" "query_agent_read_deepseek_param" {
   })
 }
 
+# [Elevation of privilege / Tampering] Read-only. answer_question() never
+# writes, so a prompt-injected or compromised Query Agent (the only agent on
+# a public endpoint) cannot alter or delete the corpus. It previously had
+# s3:PutObject on the whole bucket.
 resource "aws_iam_role_policy" "query_agent_store_access" {
-  name = "read-write-store-bucket"
+  name = "read-only-store-bucket"
   role = aws_iam_role.query_agent_lambda_exec.id
 
   policy = jsonencode({
@@ -46,7 +50,7 @@ resource "aws_iam_role_policy" "query_agent_store_access" {
     Statement = [
       {
         Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject"]
+        Action   = "s3:GetObject"
         Resource = "${aws_s3_bucket.store.arn}/*"
       },
       {
@@ -70,6 +74,15 @@ resource "aws_lambda_function" "query_agent" {
   timeout       = 60
   memory_size   = 512
 
+  # [DoS] see var.lambda_reserved_concurrency.
+  reserved_concurrent_executions = var.lambda_reserved_concurrency
+
+  # [Repudiation] retained log group owned by this config (see main.tf).
+  logging_config {
+    log_format = "Text"
+    log_group  = aws_cloudwatch_log_group.query_agent.name
+  }
+
   filename         = "${path.module}/../lambda_build_query/build.zip"
   source_code_hash = filebase64sha256("${path.module}/../lambda_build_query/build.zip")
 
@@ -81,28 +94,21 @@ resource "aws_lambda_function" "query_agent" {
   }
 }
 
-# Same pattern (and same known caveat) as the Extraction Agent's Function
-# URL in main.tf: authorization_type = NONE plus this explicit permission
-# statement are both required for anonymous invoke to actually work, and
-# on a brand-new AWS account, anonymous invoke may still be blocked by an
-# account-level anti-abuse restriction regardless — direct invocation
-# (aws lambda invoke / the console Test tab) is the reliable path either way.
-resource "aws_lambda_function_url" "query_agent_url" {
-  function_name      = aws_lambda_function.query_agent.function_name
-  authorization_type = "NONE"
+resource "aws_cloudwatch_log_group" "query_agent" {
+  name              = "/agentic-ai-maintenance-investigator/lambda/query-agent"
+  retention_in_days = var.log_retention_days
 }
 
-resource "aws_lambda_permission" "query_agent_public_url_invoke" {
-  statement_id           = "AllowPublicFunctionUrlInvoke"
-  action                 = "lambda:InvokeFunctionUrl"
-  function_name          = aws_lambda_function.query_agent.function_name
-  principal              = "*"
-  function_url_auth_type = "NONE"
+# [Spoofing / DoS] AWS_IAM, not NONE, same reasoning as the Extraction
+# Agent's URL in main.tf. The public "*" invoke permission is removed.
+resource "aws_lambda_function_url" "query_agent_url" {
+  function_name      = aws_lambda_function.query_agent.function_name
+  authorization_type = "AWS_IAM"
 }
 
 output "query_agent_function_url" {
   value       = aws_lambda_function_url.query_agent_url.function_url
-  description = "POST {\"question\": \"...\", \"split\": \"silver\"} here"
+  description = "SigV4-signed POST {\"question\": \"...\", \"split\": \"silver\"} (AWS_IAM auth). The public endpoint is query_agent_api_url."
 }
 
 output "query_agent_function_name" {

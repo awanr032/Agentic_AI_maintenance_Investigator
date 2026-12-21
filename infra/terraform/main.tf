@@ -80,11 +80,18 @@ resource "aws_lambda_function" "extraction_agent" {
   timeout       = 30
   memory_size   = 512
 
-  # No reserved_concurrent_executions: this account's total concurrency
-  # ceiling is only 10 right now (a brand-new-account default AWS raises
-  # over time), which already bounds this function tighter than any
-  # per-function reservation we could set without violating AWS's rule
-  # that unreserved capacity can't drop below 10.
+  # [DoS] null while the account-wide limit is still the new-account default
+  # of 10 (AWS refuses reservations that would leave < 10 unreserved); set
+  # var.lambda_reserved_concurrency once AWS raises the account limit.
+  reserved_concurrent_executions = var.lambda_reserved_concurrency
+
+  # [Repudiation] Logs go to a log group this config owns, with a retention
+  # period, instead of the auto-created /aws/lambda/... group that keeps logs
+  # forever.
+  logging_config {
+    log_format = "Text"
+    log_group  = aws_cloudwatch_log_group.extraction_agent.name
+  }
 
   filename         = "${path.module}/../lambda_build/build.zip"
   source_code_hash = filebase64sha256("${path.module}/../lambda_build/build.zip")
@@ -96,32 +103,28 @@ resource "aws_lambda_function" "extraction_agent" {
   }
 }
 
+resource "aws_cloudwatch_log_group" "extraction_agent" {
+  name              = "/agentic-ai-maintenance-investigator/lambda/extraction-agent"
+  retention_in_days = var.log_retention_days
+}
+
 # ---------------------------------------------------------------------------
-# Function URL: the simplest way to get a real callable HTTPS endpoint without
-# standing up API Gateway yet. authorization_type = NONE means anyone with the
-# URL can call it — acceptable for a demo endpoint hitting a metered API, but
-# worth knowing: there is no auth in front of this by default.
+# Function URL: [Spoofing / DoS] AWS_IAM, not NONE. Previously anyone on the
+# internet could call this and spend DeepSeek credit. Now only a caller with
+# AWS credentials allowed lambda:InvokeFunctionUrl on this function (that
+# means you, via a SigV4-signed request) can use it. Direct invocation
+# (`aws lambda invoke`), the documented reliable path, is unaffected. The old
+# aws_lambda_permission granting principal "*" has been removed; Terraform
+# deletes it on the next apply.
 # ---------------------------------------------------------------------------
 resource "aws_lambda_function_url" "extraction_url" {
   function_name      = aws_lambda_function.extraction_agent.function_name
-  authorization_type = "NONE"
-}
-
-# authorization_type = NONE only sets the URL's own auth mode — AWS still
-# requires this separate resource-based permission statement granting the
-# public ("*") principal the right to actually invoke it. Without this,
-# every call gets a 403 Forbidden regardless of the URL's auth setting.
-resource "aws_lambda_permission" "public_url_invoke" {
-  statement_id           = "AllowPublicFunctionUrlInvoke"
-  action                 = "lambda:InvokeFunctionUrl"
-  function_name          = aws_lambda_function.extraction_agent.function_name
-  principal              = "*"
-  function_url_auth_type = "NONE"
+  authorization_type = "AWS_IAM"
 }
 
 output "function_url" {
   value       = aws_lambda_function_url.extraction_url.function_url
-  description = "POST {\"text\": \"...\"} here to run the Extraction Agent"
+  description = "POST {\"text\": \"...\"} here (SigV4-signed, AWS_IAM auth) to run the Extraction Agent"
 }
 
 output "lambda_function_name" {

@@ -42,10 +42,19 @@ resource "aws_iam_role_policy" "pattern_agent_store_access" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
+      # [Elevation of privilege / Tampering] Reads anywhere in the store,
+      # but writes only under patterns/ (find_patterns() writes
+      # patterns/findings.json and nothing else). It previously had
+      # s3:PutObject on the whole bucket.
       {
         Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject"]
+        Action   = "s3:GetObject"
         Resource = "${aws_s3_bucket.store.arn}/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "s3:PutObject"
+        Resource = "${aws_s3_bucket.store.arn}/patterns/*"
       },
       {
         Effect   = "Allow"
@@ -71,6 +80,15 @@ resource "aws_lambda_function" "pattern_agent" {
   timeout       = 90
   memory_size   = 512
 
+  # [DoS] see var.lambda_reserved_concurrency.
+  reserved_concurrent_executions = var.lambda_reserved_concurrency
+
+  # [Repudiation] retained log group owned by this config (see main.tf).
+  logging_config {
+    log_format = "Text"
+    log_group  = aws_cloudwatch_log_group.pattern_agent.name
+  }
+
   filename         = "${path.module}/../lambda_build_pattern/build.zip"
   source_code_hash = filebase64sha256("${path.module}/../lambda_build_pattern/build.zip")
 
@@ -82,25 +100,21 @@ resource "aws_lambda_function" "pattern_agent" {
   }
 }
 
-# Same authorization_type=NONE + explicit permission pattern, and the same
-# known caveat (a new-AWS-account restriction may still block anonymous
-# invoke regardless) as the other two agents' Function URLs.
-resource "aws_lambda_function_url" "pattern_agent_url" {
-  function_name      = aws_lambda_function.pattern_agent.function_name
-  authorization_type = "NONE"
+resource "aws_cloudwatch_log_group" "pattern_agent" {
+  name              = "/agentic-ai-maintenance-investigator/lambda/pattern-agent"
+  retention_in_days = var.log_retention_days
 }
 
-resource "aws_lambda_permission" "pattern_agent_public_url_invoke" {
-  statement_id           = "AllowPublicFunctionUrlInvoke"
-  action                 = "lambda:InvokeFunctionUrl"
-  function_name          = aws_lambda_function.pattern_agent.function_name
-  principal              = "*"
-  function_url_auth_type = "NONE"
+# [Spoofing / DoS] AWS_IAM, not NONE, same reasoning as the Extraction
+# Agent's URL in main.tf. The public "*" invoke permission is removed.
+resource "aws_lambda_function_url" "pattern_agent_url" {
+  function_name      = aws_lambda_function.pattern_agent.function_name
+  authorization_type = "AWS_IAM"
 }
 
 output "pattern_agent_function_url" {
   value       = aws_lambda_function_url.pattern_agent_url.function_url
-  description = "POST {\"split\": \"silver\", \"num_candidates\": 20} here"
+  description = "SigV4-signed POST {\"split\": \"silver\", \"num_candidates\": 20} (AWS_IAM auth)"
 }
 
 output "pattern_agent_function_name" {
